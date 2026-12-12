@@ -467,14 +467,17 @@ export function resolveReadScope(
   if (sourceIdParam === '__all__') return crossSourceScope(ctx);
   if (ctx.remote === false) return { sourceId: sourceIdParam }; // local: OS is the boundary
 
-  // Own bound source: the token's registered source (auth.sourceId),
-  // falling back to the transport-threaded ctx.sourceId for authorized
-  // callers whose AuthInfo predates the source_id column. Naming your
-  // own source must never throw — scalar-scoped ops (get_page) already
-  // read it. Pre-fix, the allowedSources branch below ran first, so a
-  // federated client whose bound source was not also duplicated into
-  // allowedSources got permission_denied for its OWN source.
-  const ownBoundSource = ctx.auth ? (ctx.auth.sourceId ?? ctx.sourceId) : ctx.sourceId;
+  // Own bound source: ONLY the token's registered source (auth.sourceId).
+  // Never fall back to ctx.sourceId here — HTTP transports always fill it
+  // with `auth.sourceId ?? 'default'`, so a fallback would promote the
+  // transport default into a bound source: a client granted
+  // `allowedSources` that deliberately excludes 'default' could then read
+  // 'default' by naming it, bypassing its allowlist. Naming your own
+  // REGISTERED source must never throw — scalar-scoped ops (get_page)
+  // already read it. Pre-fix, the allowedSources branch below ran first,
+  // so a federated client whose bound source was not also duplicated
+  // into allowedSources got permission_denied for its OWN source.
+  const ownBoundSource = ctx.auth?.sourceId;
   if (ownBoundSource && sourceIdParam === ownBoundSource) {
     return { sourceId: sourceIdParam };
   }
@@ -486,15 +489,14 @@ export function resolveReadScope(
   // "unrestricted" fallthrough at the end was unreachable in production.
   if (ctx.auth?.scopes?.includes('admin')) return { sourceId: sourceIdParam };
 
-  // No-auth remote surfaces: stdio MCP (operator-launched local pipe) and
-  // the legacy bearer HTTP transport (token validated upstream, no
-  // AuthInfo threaded). Both predate multi-source scoping and honored an
-  // explicit source_id verbatim — local multi-source agents relying on
-  // per-call source selection broke when this resolver started throwing
-  // for them. Subagent tool calls are the exception: viaSubagent ctxs are
-  // LLM-driven with a hardcoded host source and stay on the strict ladder
-  // below. Authenticated (OAuth) callers always take the strict ladder.
-  if (!ctx.auth && ctx.viaSubagent !== true) return { sourceId: sourceIdParam };
+  // No-auth remote contexts deliberately get NO honoring shortcut:
+  // trust is never inferred from absent AuthInfo. The legacy bearer
+  // transport (token validated upstream, no AuthInfo threaded) and any
+  // future transport that drops AuthInfo threading must fail closed on
+  // the strict ladder below (scalar ctx.sourceId is the only source
+  // they may name — the same source a no-param call would read).
+  // Operator-launched stdio that needs per-call source selection uses
+  // the trusted local path (`gbrain call`, remote=false above).
 
   const allowed = ctx.auth?.allowedSources;
   if (allowed && allowed.length > 0) {
@@ -509,7 +511,14 @@ export function resolveReadScope(
     }
     return { sourceId: sourceIdParam };
   }
-  return { sourceId: sourceIdParam }; // unrestricted (no source binding)
+  // Fail closed: a remote context with neither AuthInfo nor a scalar
+  // binding has no authorized source to honor. Only an AUTHENTICATED
+  // caller with no source binding at all is unrestricted (admin /
+  // pre-v60 unscoped clients) — absent auth never widens scope.
+  if (!ctx.auth) {
+    throw new Error(`permission_denied: not authorized to read source '${sourceIdParam}'`);
+  }
+  return { sourceId: sourceIdParam }; // unrestricted authenticated (no source binding)
 }
 
 export interface Operation {

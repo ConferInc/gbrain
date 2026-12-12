@@ -261,6 +261,49 @@ describe('source filtering (degraded mode)', () => {
     expect(res.content[0].text).toContain('permission_denied');
   });
 
+  // Qodo #11 (a): a client with allowedSources but NO registered bound
+  // source must not gain 'default' via the transport-filled
+  // ctx.sourceId fallback — naming 'default' (excluded from its grant)
+  // is permission_denied even though ctx.sourceId === 'default'.
+  // Naming a granted source still works.
+  test("transport-default source_id is not own-bound: grant excluding 'default' still denies it", async () => {
+    const noBoundOpts = {
+      sourceId: 'default',
+      auth: authInfo({
+        clientId: 'gbrain_cl_nobound',
+        clientName: 'nobound',
+        allowedSources: ['people-directory'],
+      }),
+    };
+    const denied = await dispatchToolCall(engine, 'search', { query: 'zephyr', source_id: 'default' }, {
+      remote: true, ...noBoundOpts,
+    } as never);
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toContain('permission_denied');
+
+    const granted = await callSlugs('search', { query: 'zephyr', source_id: 'people-directory' }, noBoundOpts);
+    expect(granted).toEqual(['people/alice-example']);
+  });
+
+  // Qodo #11 (b): a remote context without AuthInfo (legacy bearer /
+  // stdio shape: transport-filled scalar, no auth threaded) must fail
+  // closed on an explicit non-scalar source — trust is never inferred
+  // from absent auth. Naming the scalar itself still works.
+  test('no-auth remote explicit source_id fails closed (legacy bearer shape)', async () => {
+    const denied = await dispatchToolCall(engine, 'search', { query: 'zephyr', source_id: 'agent-context' }, {
+      remote: true, sourceId: 'default',
+    } as never);
+    expect(denied.isError).toBe(true);
+    expect(denied.content[0].text).toContain('permission_denied');
+
+    const scalar = await dispatchToolCall(engine, 'search', { query: 'zephyr', source_id: 'default' }, {
+      remote: true, sourceId: 'default',
+    } as never);
+    expect(scalar.isError).toBeFalsy();
+    const slugs = (JSON.parse(scalar.content[0].text) as Array<{ slug: string }>).map(r => r.slug);
+    expect(slugs).toContain('concepts/zephyr-protocol');
+  });
+
   test('admin-scope client may name any source explicitly (real transports always fill ctx.sourceId)', async () => {
     const adminOpts = {
       sourceId: 'default',

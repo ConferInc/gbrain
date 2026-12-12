@@ -151,6 +151,40 @@ describeE2E('serve-http OAuth 2.1 E2E (v0.26.1 + v0.26.2 + v0.26.3)', () => {
     expect(data.scope).toContain('read');
   });
 
+  // Greptile #11: discovery advertises client_secret_basic, so a
+  // Basic-only client_credentials request (credentials ONLY in the
+  // Authorization header, none in the body) must mint a token — the
+  // client_credentials handler previously 400'd before the later
+  // Basic parser could run.
+  test('mint token via client_credentials with client_secret_basic (header-only credentials)', async () => {
+    const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+    const res = await fetch(`${BASE}/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Authorization': `Basic ${basic}`,
+      },
+      body: `grant_type=client_credentials&scope=${encodeURIComponent('read')}`,
+    });
+    expect(res.ok).toBe(true);
+    const data = await res.json() as any;
+    expect(data.access_token).toMatch(/^gbrain_at_/);
+  });
+
+  test('client_credentials with wrong Basic secret is rejected', async () => {
+    const basic = Buffer.from(`${clientId}:wrong-secret`).toString('base64');
+    const res = await fetch(`${BASE}/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Authorization': `Basic ${basic}`,
+      },
+      body: `grant_type=client_credentials&scope=${encodeURIComponent('read')}`,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBeGreaterThanOrEqual(400);
+  });
+
   test('minted token is accepted at /mcp — tools/list returns tools', async () => {
     const { access_token } = await mintToken('read');
     const res = await mcpCall(access_token, 'tools/list');
@@ -210,6 +244,9 @@ describeE2E('serve-http OAuth 2.1 E2E (v0.26.1 + v0.26.2 + v0.26.3)', () => {
     expect(meta.grant_types_supported).toContain('authorization_code');
     expect(meta.grant_types_supported).toContain('refresh_token');
     expect(meta.grant_types_supported).toContain('client_credentials');
+    // And the advertised Basic auth method must actually be accepted
+    // by every grant handler (see the client_secret_basic mint test).
+    expect(meta.token_endpoint_auth_methods_supported).toContain('client_secret_basic');
   });
 
   test('OAuth metadata issuer matches public URL', async () => {

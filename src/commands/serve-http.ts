@@ -263,6 +263,58 @@ export function resolveMcpResourceServerUrl(issuerUrl: URL): URL {
   return new URL('mcp', base);
 }
 
+/**
+ * Parse an `Authorization: Basic …` client credential pair (RFC 6749
+ * §2.3.1 `client_secret_basic`). The client_id / client_secret are
+ * form-urlencoded before base64-encoding, so each side is
+ * `decodeURIComponent`-ed after splitting on the first ':'.
+ *
+ * Returns undefined for a non-Basic or malformed header — callers treat
+ * that as "no Basic credentials presented" and fall back to body
+ * credentials / the public-client path, never as empty credentials.
+ */
+export function parseBasicClientCredentials(
+  authHeader: string | string[] | undefined,
+): { clientId: string; clientSecret: string } | undefined {
+  const header = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+  if (!header || !header.startsWith('Basic ')) return undefined;
+  try {
+    const decoded = Buffer.from(header.slice('Basic '.length), 'base64').toString('utf8');
+    const idx = decoded.indexOf(':');
+    if (idx === -1) return undefined;
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, idx)),
+      clientSecret: decodeURIComponent(decoded.slice(idx + 1)),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve the client credentials presented on a `/token` request from
+ * either the POST body (`client_secret_post`) or the `Authorization:
+ * Basic` header (`client_secret_basic`). Body values win when present
+ * (pre-existing confidential-handler precedence); a field missing from
+ * the body is filled from Basic. This is the single resolver both
+ * `/token` handlers use, so every grant type that advertises
+ * `client_secret_basic` in discovery metadata actually accepts it —
+ * including `client_credentials`, whose handler previously required
+ * body credentials and rejected Basic-only clients with HTTP 400.
+ */
+export function resolveTokenClientCredentials(
+  body: { client_id?: unknown; client_secret?: unknown } | undefined,
+  authHeader: string | string[] | undefined,
+): { clientId: string | undefined; clientSecret: string | undefined } {
+  const basic = parseBasicClientCredentials(authHeader);
+  const bodyId = typeof body?.client_id === 'string' && body.client_id.length > 0 ? body.client_id : undefined;
+  const bodySecret = typeof body?.client_secret === 'string' && body.client_secret.length > 0 ? body.client_secret : undefined;
+  return {
+    clientId: bodyId ?? basic?.clientId,
+    clientSecret: bodySecret ?? basic?.clientSecret,
+  };
+}
+
 export function resolveCorsOrigin(allowlist: Set<string> | null): cors.CorsOptions['origin'] {
   if (allowlist === null) return false;
   return (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
@@ -549,13 +601,18 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     }
 
     try {
-      const { client_id, client_secret, scope } = req.body;
-      if (!client_id || !client_secret) {
+      const { scope } = req.body;
+      // Discovery advertises client_secret_basic, so Basic-only clients
+      // (credentials solely in the Authorization header) must work here
+      // too — resolve body-or-Basic credentials, exactly like the
+      // confidential authorization_code/refresh_token handler below.
+      const { clientId, clientSecret } = resolveTokenClientCredentials(req.body, req.headers.authorization);
+      if (!clientId || !clientSecret) {
         res.status(400).json({ error: 'invalid_request', error_description: 'client_id and client_secret required' });
         return;
       }
 
-      const tokens = await oauthProvider.exchangeClientCredentials(client_id, client_secret, scope);
+      const tokens = await oauthProvider.exchangeClientCredentials(clientId, clientSecret, scope);
       res.json(tokens);
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Unknown error';
@@ -583,22 +640,10 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     // Detect confidential auth: either client_secret in body
     // (client_secret_post) OR Authorization: Basic header
     // (client_secret_basic). Public PKCE clients omit both.
-    const bodySecret: string | undefined = req.body?.client_secret;
-    let clientId: string | undefined = req.body?.client_id;
-    let presentedSecret: string | undefined = bodySecret;
-    const authHeader = (req.headers.authorization ?? '').toString();
-    if (!presentedSecret && authHeader.startsWith('Basic ')) {
-      try {
-        const decoded = Buffer.from(authHeader.slice('Basic '.length), 'base64').toString('utf8');
-        const idx = decoded.indexOf(':');
-        if (idx > -1) {
-          clientId ||= decodeURIComponent(decoded.slice(0, idx));
-          presentedSecret = decodeURIComponent(decoded.slice(idx + 1));
-        }
-      } catch {
-        // Malformed Basic header → falls through; SDK will reject
-      }
-    }
+    const { clientId, clientSecret: presentedSecret } = resolveTokenClientCredentials(
+      req.body,
+      req.headers.authorization,
+    );
     if (!clientId || !presentedSecret) {
       return next(); // Public client path; SDK handles.
     }
@@ -696,10 +741,11 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         if (body?.grant_types_supported && !body.grant_types_supported.includes('client_credentials')) {
           body.grant_types_supported.push('client_credentials');
         }
-        // The custom /token handler above also verifies confidential
-        // clients via HTTP Basic (client_secret_basic) — advertise it so
-        // clients that prefer Basic over POST-body secrets can discover
-        // the supported method instead of guessing.
+        // The custom /token handlers above resolve credentials from
+        // either the body (client_secret_post) or the Authorization:
+        // Basic header (client_secret_basic) for every grant type —
+        // advertise Basic so clients that prefer it over POST-body
+        // secrets can discover the supported method instead of guessing.
         if (
           body?.token_endpoint_auth_methods_supported &&
           !body.token_endpoint_auth_methods_supported.includes('client_secret_basic')

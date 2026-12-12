@@ -176,8 +176,13 @@ describe('op-layer capture — query', () => {
   });
 
   test('explicit source_id overrides ctx.sourceId for query retrieval', async () => {
+    // Authorized shape: an authenticated client whose allowedSources
+    // includes 'testsrc' may name it explicitly. (A no-auth remote ctx
+    // naming a non-scalar source is permission_denied — see
+    // cross-source-scope-authz.test.ts.)
     const ctx = makeCtx({
       sourceId: 'default',
+      auth: { allowedSources: ['testsrc'] } as never,
       config: makeConfig({ capture: false }),
     });
 
