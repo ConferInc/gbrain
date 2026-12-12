@@ -79,6 +79,16 @@ COPY src/commands/takes.ts               /root/.bun/install/global/node_modules/
 # subagent fell back to "no LLM available". Overlay the patched recipe so gpt-5.5
 # is allow-listed for chat + expansion. Reasoning then runs on openai:gpt-5.5.
 COPY src/core/ai/recipes/openai.ts       /root/.bun/install/global/node_modules/gbrain/src/core/ai/recipes/openai.ts
+# MCP search/degraded-embedding compatibility (Dec 2026) — dispatch.ts carries
+# remote-client argument normalization (null optionals, stringified scalars,
+# search/query aliases); serve-http.ts carries protected-resource discovery
+# (resourceServerUrl + resource_metadata on 401) for ChatGPT/Grok Bot remote
+# PKCE clients; server.ts keeps the stdio handleToolCall path on the same
+# normalization. All three MUST ship or the operations.ts overlay alone
+# leaves prod behavior unchanged.
+COPY src/mcp/dispatch.ts                /root/.bun/install/global/node_modules/gbrain/src/mcp/dispatch.ts
+COPY src/mcp/server.ts                  /root/.bun/install/global/node_modules/gbrain/src/mcp/server.ts
+COPY src/commands/serve-http.ts         /root/.bun/install/global/node_modules/gbrain/src/commands/serve-http.ts
 
 EXPOSE 3000
 

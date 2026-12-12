@@ -699,10 +699,28 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
       // already read all sources, so they need no union. This makes federated:true
       // the single source of truth for "public" (new public sources auto-propagate),
       // and it fixes "federated sources unreachable via MCP retrieval".
+      //
+      // The client's OWN bound source (row.source_id, server-registered at
+      // client creation — never caller-supplied) must also stay in the set:
+      // sourceScopeOpts prefers allowedSources over the scalar sourceId, so
+      // unioning public sources WITHOUT the bound source silently scopes
+      // search/query to public sources only while get_page (scalar-scoped)
+      // still reads the bound source — the "get_page works, search returns
+      // nothing" asymmetry. Pre-union, federated_read=[] fell through to the
+      // scalar; the union turned [] into a non-empty public-only set and
+      // dropped the bound source.
       if (allowedSources !== undefined) {
         const fed = await this.getFederatedSourceIds();
-        if (fed.length > 0) {
-          allowedSources = Array.from(new Set([...allowedSources, ...fed]));
+        const ownSourceId = typeof row.source_id === 'string' && row.source_id.length > 0
+          ? row.source_id
+          : undefined;
+        const unioned = Array.from(new Set([
+          ...(ownSourceId ? [ownSourceId] : []),
+          ...allowedSources,
+          ...fed,
+        ]));
+        if (unioned.length > 0) {
+          allowedSources = unioned;
         }
       }
       return {

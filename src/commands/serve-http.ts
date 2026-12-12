@@ -20,7 +20,7 @@ import { safeHexEqual } from '../core/timing-safe.ts';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import type { BrainEngine } from '../core/engine.ts';
 import { operations, OperationError } from '../core/operations.ts';
@@ -247,6 +247,74 @@ export function parseCorsAllowlistOAuth(): Set<string> | null {
  * cors package translates to "no CORS headers needed" — they're not
  * cross-origin so they don't trigger the gate.
  */
+/**
+ * Resolve the protected-resource URL for the MCP endpoint from the issuer
+ * URL. The MCP resource is `<issuer>/mcp`; the SDK's mcpAuthRouter defaults
+ * `resourceServerUrl` to the issuer itself, which serves protected-resource
+ * metadata at `/.well-known/oauth-protected-resource` (no path suffix) with
+ * `resource: <issuer origin>`. Spec-compliant remote clients (Grok Bot,
+ * ChatGPT connectors) instead derive the metadata URL from the MCP URL —
+ * `…/.well-known/oauth-protected-resource/mcp` — and get a 404. Passing the
+ * explicit `/mcp`-suffixed resource URL fixes both the route and the
+ * advertised `resource` value.
+ */
+export function resolveMcpResourceServerUrl(issuerUrl: URL): URL {
+  const base = issuerUrl.href.endsWith('/') ? issuerUrl.href : `${issuerUrl.href}/`;
+  return new URL('mcp', base);
+}
+
+/**
+ * Parse an `Authorization: Basic …` client credential pair (RFC 6749
+ * §2.3.1 `client_secret_basic`). The client_id / client_secret are
+ * form-urlencoded before base64-encoding, so each side is
+ * `decodeURIComponent`-ed after splitting on the first ':'.
+ *
+ * Returns undefined for a non-Basic or malformed header — callers treat
+ * that as "no Basic credentials presented" and fall back to body
+ * credentials / the public-client path, never as empty credentials.
+ */
+export function parseBasicClientCredentials(
+  authHeader: string | string[] | undefined,
+): { clientId: string; clientSecret: string } | undefined {
+  const header = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+  if (!header || !header.startsWith('Basic ')) return undefined;
+  try {
+    const decoded = Buffer.from(header.slice('Basic '.length), 'base64').toString('utf8');
+    const idx = decoded.indexOf(':');
+    if (idx === -1) return undefined;
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, idx)),
+      clientSecret: decodeURIComponent(decoded.slice(idx + 1)),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve the client credentials presented on a `/token` request from
+ * either the POST body (`client_secret_post`) or the `Authorization:
+ * Basic` header (`client_secret_basic`). Body values win when present
+ * (pre-existing confidential-handler precedence); a field missing from
+ * the body is filled from Basic. This is the single resolver both
+ * `/token` handlers use, so every grant type that advertises
+ * `client_secret_basic` in discovery metadata actually accepts it —
+ * including `client_credentials`, whose handler previously required
+ * body credentials and rejected Basic-only clients with HTTP 400.
+ */
+export function resolveTokenClientCredentials(
+  body: { client_id?: unknown; client_secret?: unknown } | undefined,
+  authHeader: string | string[] | undefined,
+): { clientId: string | undefined; clientSecret: string | undefined } {
+  const basic = parseBasicClientCredentials(authHeader);
+  const bodyId = typeof body?.client_id === 'string' && body.client_id.length > 0 ? body.client_id : undefined;
+  const bodySecret = typeof body?.client_secret === 'string' && body.client_secret.length > 0 ? body.client_secret : undefined;
+  return {
+    clientId: bodyId ?? basic?.clientId,
+    clientSecret: bodySecret ?? basic?.clientSecret,
+  };
+}
+
 export function resolveCorsOrigin(allowlist: Set<string> | null): cors.CorsOptions['origin'] {
   if (allowlist === null) return false;
   return (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
@@ -533,13 +601,18 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     }
 
     try {
-      const { client_id, client_secret, scope } = req.body;
-      if (!client_id || !client_secret) {
+      const { scope } = req.body;
+      // Discovery advertises client_secret_basic, so Basic-only clients
+      // (credentials solely in the Authorization header) must work here
+      // too — resolve body-or-Basic credentials, exactly like the
+      // confidential authorization_code/refresh_token handler below.
+      const { clientId, clientSecret } = resolveTokenClientCredentials(req.body, req.headers.authorization);
+      if (!clientId || !clientSecret) {
         res.status(400).json({ error: 'invalid_request', error_description: 'client_id and client_secret required' });
         return;
       }
 
-      const tokens = await oauthProvider.exchangeClientCredentials(client_id, client_secret, scope);
+      const tokens = await oauthProvider.exchangeClientCredentials(clientId, clientSecret, scope);
       res.json(tokens);
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Unknown error';
@@ -567,22 +640,10 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     // Detect confidential auth: either client_secret in body
     // (client_secret_post) OR Authorization: Basic header
     // (client_secret_basic). Public PKCE clients omit both.
-    const bodySecret: string | undefined = req.body?.client_secret;
-    let clientId: string | undefined = req.body?.client_id;
-    let presentedSecret: string | undefined = bodySecret;
-    const authHeader = (req.headers.authorization ?? '').toString();
-    if (!presentedSecret && authHeader.startsWith('Basic ')) {
-      try {
-        const decoded = Buffer.from(authHeader.slice('Basic '.length), 'base64').toString('utf8');
-        const idx = decoded.indexOf(':');
-        if (idx > -1) {
-          clientId ||= decodeURIComponent(decoded.slice(0, idx));
-          presentedSecret = decodeURIComponent(decoded.slice(idx + 1));
-        }
-      } catch {
-        // Malformed Basic header → falls through; SDK will reject
-      }
-    }
+    const { clientId, clientSecret: presentedSecret } = resolveTokenClientCredentials(
+      req.body,
+      req.headers.authorization,
+    );
     if (!clientId || !presentedSecret) {
       return next(); // Public client path; SDK handles.
     }
@@ -644,9 +705,17 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     path: '/admin',
   });
 
+  // Protected-resource identity for discovery (RFC 9728): the MCP endpoint
+  // is `<issuer>/mcp`, not the issuer origin. Without this the SDK serves
+  // metadata at the unsuffixed path and remote PKCE clients deriving
+  // `/.well-known/oauth-protected-resource/mcp` from the MCP URL 404.
+  const mcpResourceServerUrl = resolveMcpResourceServerUrl(issuerUrl);
+  const mcpResourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(mcpResourceServerUrl);
+
   const authRouterOptions: any = {
     provider: oauthProvider,
     issuerUrl,
+    resourceServerUrl: mcpResourceServerUrl,
     // v0.28: scopesSupported sourced from ALLOWED_SCOPES_LIST so MCP clients
     // (Claude Desktop, ChatGPT, Perplexity) can discover sources_admin and
     // users_admin via /.well-known/oauth-authorization-server. The legacy
@@ -671,6 +740,17 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       (res as any).json = (body: any) => {
         if (body?.grant_types_supported && !body.grant_types_supported.includes('client_credentials')) {
           body.grant_types_supported.push('client_credentials');
+        }
+        // The custom /token handlers above resolve credentials from
+        // either the body (client_secret_post) or the Authorization:
+        // Basic header (client_secret_basic) for every grant type —
+        // advertise Basic so clients that prefer it over POST-body
+        // secrets can discover the supported method instead of guessing.
+        if (
+          body?.token_endpoint_auth_methods_supported &&
+          !body.token_endpoint_auth_methods_supported.includes('client_secret_basic')
+        ) {
+          body.token_endpoint_auth_methods_supported.push('client_secret_basic');
         }
         return origJson(body);
       };
@@ -1368,7 +1448,11 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     res.status(405).json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed' }, id: null });
   });
 
-  app.post('/mcp', requireBearerAuth({ verifier: oauthProvider }), async (req: Request, res: Response) => {
+  // resourceMetadataUrl → WWW-Authenticate: Bearer …, resource_metadata="…"
+  // on 401s (RFC 9728 §5.1). Spec-compliant remote clients start discovery
+  // from that pointer; without it they must guess the authorization-server
+  // metadata URL, which PKCE-only clients (Grok Bot) cannot do.
+  app.post('/mcp', requireBearerAuth({ verifier: oauthProvider, resourceMetadataUrl: mcpResourceMetadataUrl }), async (req: Request, res: Response) => {
     const startTime = Date.now();
     const authInfo = (req as any).auth as AuthInfo;
 
