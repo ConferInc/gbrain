@@ -25,6 +25,7 @@ import { stripFactsFence } from './facts-fence.ts';
 import { bumpLastRetrievedAt } from './last-retrieved.ts';
 import { CJK_SLUG_CHARS } from './cjk.ts';
 import { hasScope } from './scope.ts';
+import { resolveSourceSensitivity } from './principal.ts';
 import * as db from './db.ts';
 import { VERSION } from '../version.ts';
 import {
@@ -269,6 +270,22 @@ export interface AuthInfo {
    * case (back-compat).
    */
   allowedSources?: string[];
+  /**
+   * Unified principal (Dec 2026): canonical identity grouping every OAuth
+   * client device for one person/agent. Populated by oauth-provider from
+   * `oauth_clients.principal_id` → `principals` row at verify time.
+   * Undefined for legacy per-client grants.
+   */
+  principalId?: string;
+  /** Principal roles (e.g. ['engineer']) driving project-source bundles. */
+  roles?: string[];
+  /**
+   * Existing confidential-sensitivity sources EXCLUDED from this caller's
+   * read set. Defense-in-depth belt for `resolveReadScope`: even a stale
+   * or hand-built `allowedSources` containing one of these is denied.
+   * Populated by oauth-provider via principal.ts `resolvePrincipalAccess`.
+   */
+  deniedSources?: string[];
 }
 
 export interface OperationContext {
@@ -498,6 +515,15 @@ export function resolveReadScope(
   // Operator-launched stdio that needs per-call source selection uses
   // the trusted local path (`gbrain call`, remote=false above).
 
+  // Sensitivity fence (unified-principal wave): a confidential source the
+  // resolver excluded for this caller is denied even if a stale/hand-built
+  // `allowedSources` still contains it. Placed after the own-bound/admin
+  // short-circuits above — the provider never lists an authorized
+  // confidential source here, so those paths are unaffected.
+  if (ctx.auth?.deniedSources?.includes(sourceIdParam)) {
+    throw new Error(`permission_denied: not authorized to read source '${sourceIdParam}'`);
+  }
+
   const allowed = ctx.auth?.allowedSources;
   if (allowed && allowed.length > 0) {
     if (!allowed.includes(sourceIdParam)) {
@@ -561,27 +587,23 @@ const get_page: Operation = {
     const slug = p.slug as string;
     const fuzzy = (p.fuzzy as boolean) || false;
     const includeDeleted = (p.include_deleted as boolean) === true;
-    // v0.31.8 (D20): thread ctx.sourceId through read-side ops. Only pass
-    // sourceId when it's set on ctx — when unset (local CLI default chain
-    // resolves to no source), the engine two-branch query falls through to
-    // the cross-source view, preserving pre-v0.31.8 behavior. MCP callers
-    // (stdio + HTTP) populate ctx.sourceId via the transport layer.
-    const sourceOpts = ctx.sourceId ? { sourceId: ctx.sourceId } : {};
-    // v0.41.13 #1436: fuzzy resolveSlugs ALSO needs source scope — pre-fix
-    // it was unscoped, so a remote `get_page` with `fuzzy: true` could
-    // return candidates from sources outside ctx.auth.allowedSources /
-    // ctx.sourceId. sourceScopeOpts(ctx) is the canonical precedence
-    // ladder (federated array > scalar > nothing) shared with every other
-    // read-side handler.
-    const fuzzyScope = sourceScopeOpts(ctx);
+    // Read scope via the canonical ladder (federated array > scalar >
+    // nothing), shared with every other read-side handler. Pre-fix this
+    // handler used the SCALAR ctx.sourceId only, so a federated/principal
+    // client granted read on project sources (e.g. `los`, `confer-code`)
+    // but bound to a different write source got page_not_found for every
+    // legitimate cross-source read — while search/query worked. The
+    // engine's GetPageOpts.sourceIds (array wins) now matches
+    // PageFilters semantics exactly.
+    const readScope = sourceScopeOpts(ctx);
 
-    let page = await ctx.engine.getPage(slug, { includeDeleted, ...sourceOpts });
+    let page = await ctx.engine.getPage(slug, { includeDeleted, ...readScope });
     let resolved_slug: string | undefined;
 
     if (!page && fuzzy) {
-      const candidates = await ctx.engine.resolveSlugs(slug, fuzzyScope);
+      const candidates = await ctx.engine.resolveSlugs(slug, readScope);
       if (candidates.length === 1) {
-        page = await ctx.engine.getPage(candidates[0], { includeDeleted, ...sourceOpts });
+        page = await ctx.engine.getPage(candidates[0], { includeDeleted, ...readScope });
         resolved_slug = candidates[0];
       } else if (candidates.length > 1) {
         return { error: 'ambiguous_slug', candidates };
@@ -599,7 +621,9 @@ const get_page: Operation = {
     // inside bumpLastRetrievedAt (D2).
     bumpLastRetrievedAt(ctx.engine, [page.id]);
 
-    const tags = await ctx.engine.getTags(page.slug, sourceOpts);
+    // Tags belong to the page's own source tenant — scope by the resolved
+    // page's source_id, not the caller's write scalar.
+    const tags = await ctx.engine.getTags(page.slug, { sourceId: page.source_id });
     // Privacy boundary for the per-token allow-list (v0.28.6 for takes,
     // v0.32.2 for facts).
     //
@@ -761,6 +785,35 @@ const put_page: Operation = {
           `put_page: writing to source '${requestedSource}' requires 'admin' or 'sources_admin' scope (your token is scoped to source '${ctx.sourceId ?? 'default'}').`,
           "Omit `source` to write to your own source, or use an admin-scoped token to target another source.",
         );
+      }
+    }
+
+    // Sensitivity write fence (unified-principal wave): a remote caller
+    // may write to a confidential-sensitivity source ONLY when it is the
+    // caller's own bound write source (a dedicated finance/HR agent
+    // client deliberately scoped to that source by an operator).
+    // `sources_admin` alone does NOT authorize targeting someone else's
+    // confidential source — managing sources is not a content-write grant
+    // into restricted tenants. Local CLI (OS boundary) is exempt.
+    // Runs before the dry-run short-circuit so previews surface the denial.
+    if (ctx.remote !== false && writeSourceId) {
+      const isOwnWriteSource = writeSourceId === ctx.sourceId;
+      if (!isOwnWriteSource) {
+        let sensitivity: string = resolveSourceSensitivity(writeSourceId, {});
+        try {
+          const rows = await ctx.engine.executeRaw<{ config: unknown }>(
+            `SELECT config FROM sources WHERE id = $1`,
+            [writeSourceId],
+          );
+          if (rows[0]) sensitivity = resolveSourceSensitivity(writeSourceId, rows[0].config);
+        } catch { /* fall back to the name floor resolved above */ }
+        if (sensitivity === 'confidential') {
+          throw new OperationError(
+            'permission_denied',
+            `put_page: writing to confidential source '${writeSourceId}' requires it to be your token's own bound write source (current: '${ctx.sourceId}'). ` +
+              `Grant the target via a principal's write_source or use a client bound to '${writeSourceId}'.`,
+          );
+        }
       }
     }
 
@@ -3350,6 +3403,18 @@ const whoami: Operation = {
     // access_tokens reuse `name` as both clientId and clientName (verifyAccessToken
     // at oauth-provider.ts:417-430). Detect by inspecting the prefix.
     const isOauth = ctx.auth.clientId.startsWith('gbrain_cl_');
+    // Unified-principal visibility (Dec 2026): the resolved canonical
+    // grant set, identical for every client device of the same principal.
+    // `read_sources: null` = unrestricted (legacy unwired/admin shapes);
+    // `denied_confidential_sources` lists sensitive source ids excluded
+    // by policy. Source ids only — never content, paths, or secrets.
+    const principalVisibility = {
+      principal_id: ctx.auth.principalId ?? null,
+      roles: ctx.auth.roles ?? [],
+      write_source: ctx.auth.sourceId ?? ctx.sourceId ?? null,
+      read_sources: ctx.auth.allowedSources ?? null,
+      denied_confidential_sources: ctx.auth.deniedSources ?? [],
+    };
     if (isOauth) {
       return {
         transport: 'oauth',
@@ -3357,6 +3422,7 @@ const whoami: Operation = {
         client_name: ctx.auth.clientName ?? ctx.auth.clientId,
         scopes: ctx.auth.scopes,
         expires_at: ctx.auth.expiresAt ?? null,
+        ...principalVisibility,
         embeddings,
       };
     }
@@ -3365,6 +3431,7 @@ const whoami: Operation = {
       token_name: ctx.auth.clientName ?? ctx.auth.clientId,
       scopes: ctx.auth.scopes,
       expires_at: null,
+      ...principalVisibility,
       embeddings,
     };
   },
@@ -3395,6 +3462,13 @@ const sources_add: Operation = {
     federated: {
       type: 'boolean',
       description: 'true → cross-source default search. false → isolated.',
+    },
+    sensitivity: {
+      type: 'string',
+      description:
+        "Source sensitivity tier: 'public' | 'project' | 'confidential'. " +
+        'Confidential requires an explicit principal grant to read; ids containing ' +
+        "'restricted'/'confidential' cannot be registered below 'confidential'.",
     },
     clone_dir: {
       type: 'string',
@@ -3441,6 +3515,7 @@ const sources_add: Operation = {
       remoteUrl: p.url as string | undefined,
       federated:
         p.federated === undefined ? null : (p.federated as boolean),
+      sensitivity: p.sensitivity as string | undefined,
       cloneDir: remoteCloneDir,
     });
     return row;
@@ -3460,11 +3535,22 @@ const sources_list: Operation = {
   scope: 'read',
   handler: async (ctx, p) => {
     const { listSources } = await import('./sources-ops.ts');
-    return {
-      sources: await listSources(ctx.engine, {
-        includeArchived: (p.include_archived as boolean) === true,
-      }),
-    };
+    const all = await listSources(ctx.engine, {
+      includeArchived: (p.include_archived as boolean) === true,
+    });
+    // Source-list fence: a source-scoped remote caller only learns about
+    // sources it may read (ids, paths, remote_urls, and page counts of
+    // restricted/confidential sources are themselves sensitive metadata).
+    // Local CLI, admin-scope, and no-auth operator pipes (stdio/legacy
+    // bearer, mirroring resolveReadScope) see the full registry.
+    if (ctx.remote === false) return { sources: all };
+    if (!ctx.auth && ctx.viaSubagent !== true) return { sources: all };
+    if (ctx.auth && hasScope(ctx.auth.scopes, 'admin')) return { sources: all };
+    const allowed = ctx.auth?.allowedSources;
+    const readSet = new Set(
+      allowed && allowed.length > 0 ? allowed : [ctx.sourceId],
+    );
+    return { sources: all.filter((s) => readSet.has(s.id)) };
   },
   cliHints: { name: 'sources_list', hidden: true },
 };
@@ -3516,7 +3602,24 @@ const sources_status: Operation = {
   scope: 'read',
   handler: async (ctx, p) => {
     const { getSourceStatus } = await import('./sources-ops.ts');
-    return getSourceStatus(ctx.engine, p.id as string);
+    // Same fence as sources_list: a source-scoped remote caller probing
+    // an unauthorized (e.g. confidential) source id gets a uniform
+    // permission_denied — no existence, path, or page-count oracle.
+    const targetId = p.id as string;
+    if (ctx.remote !== false && ctx.auth && !hasScope(ctx.auth.scopes, 'admin')) {
+      const allowed = ctx.auth.allowedSources;
+      const authorized =
+        allowed && allowed.length > 0
+          ? allowed.includes(targetId)
+          : targetId === ctx.sourceId;
+      if (!authorized) {
+        throw new OperationError(
+          'permission_denied',
+          `not authorized to inspect source '${targetId}'`,
+        );
+      }
+    }
+    return getSourceStatus(ctx.engine, targetId);
   },
   cliHints: { name: 'sources_status', hidden: true },
 };

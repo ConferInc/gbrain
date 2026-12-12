@@ -346,6 +346,7 @@ interface RegisterClientArgs {
   federatedRead: string[] | undefined;
   redirectUris: string[];
   tokenEndpointAuthMethod: string | undefined;
+  principalId: string | undefined;
 }
 
 export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
@@ -356,6 +357,7 @@ export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
     federatedRead: undefined,
     redirectUris: [],
     tokenEndpointAuthMethod: undefined,
+    principalId: undefined,
   };
   let i = 0;
   let grantTypesSet = false;
@@ -389,6 +391,9 @@ export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
       case '--token-endpoint-auth-method':
         out.tokenEndpointAuthMethod = requireValue();
         i += 2; break;
+      case '--principal':
+        out.principalId = requireValue();
+        i += 2; break;
       default:
         throw new Error(`Unknown flag: ${flag}`);
     }
@@ -416,14 +421,14 @@ async function registerClient(name: string, args: string[]) {
     console.error('Usage: auth register-client <name> [--grant-types G] [--scopes S] [--source SOURCE] [--federated-read SRC1,SRC2,...] [--redirect-uri URI ...] [--token-endpoint-auth-method client_secret_post|client_secret_basic|none]');
     process.exit(1);
   }
-  const { grantTypes, scopes, sourceId, federatedRead, redirectUris, tokenEndpointAuthMethod } = parsed;
+  const { grantTypes, scopes, sourceId, federatedRead, redirectUris, tokenEndpointAuthMethod, principalId } = parsed;
 
   try {
     await withConfiguredSql(async (sql) => {
       const { GBrainOAuthProvider } = await import('../core/oauth-provider.ts');
       const provider = new GBrainOAuthProvider({ sql });
       const { clientId, clientSecret } = await provider.registerClientManual(
-        name, grantTypes, scopes, redirectUris, sourceId, federatedRead, tokenEndpointAuthMethod,
+        name, grantTypes, scopes, redirectUris, sourceId, federatedRead, tokenEndpointAuthMethod, principalId,
       );
       const effectiveFederated = federatedRead && federatedRead.length > 0 ? federatedRead : [sourceId];
       const effectiveAuthMethod = tokenEndpointAuthMethod || 'client_secret_post';
@@ -441,13 +446,82 @@ async function registerClient(name: string, args: string[]) {
         console.log(`  Redirect URIs:       ${redirectUris.join(', ')}`);
       }
       console.log(`  Write source:        ${sourceId}`);
-      console.log(`  Federated reads:     ${effectiveFederated.join(', ')}\n`);
+      console.log(`  Federated reads:     ${effectiveFederated.join(', ')}`);
+      if (principalId) {
+        console.log(`  Principal:           ${principalId} (canonical grants override per-client source/federated copies)`);
+      }
+      console.log('');
       if (clientSecret) {
         console.log('Save the client secret — it will not be shown again.');
       } else {
         console.log('Public client (PKCE-only) — no secret needed.');
       }
       console.log(`Revoke with: gbrain auth revoke-client "${clientId}"`);
+    });
+  } catch (e: any) {
+    console.error('Error:', e.message);
+    process.exit(1);
+  }
+}
+
+/**
+ * `gbrain auth principal create <id> [--name N] [--roles r1,r2]
+ * [--read src1,src2] [--write src]` — create/replace the canonical
+ * principal shared by every client device bound via
+ * `auth register-client --principal <id>`. Explicit `--read` grants are
+ * the ONLY way a confidential source becomes readable for that principal.
+ */
+async function principalCreate(args: string[]): Promise<void> {
+  const id = args.find((a) => !a.startsWith('--'));
+  if (!id) {
+    console.error('Usage: auth principal create <id> [--name N] [--roles r1,r2] [--read src1,src2] [--write src]');
+    process.exit(1);
+  }
+  const flagValue = (flag: string): string | undefined => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : undefined;
+  };
+  const parseList = (v: string | undefined): string[] | undefined =>
+    v === undefined ? undefined : v.split(',').map((s) => s.trim()).filter(Boolean);
+  try {
+    await withConfiguredSql(async (sql) => {
+      const { GBrainOAuthProvider } = await import('../core/oauth-provider.ts');
+      const provider = new GBrainOAuthProvider({ sql });
+      const grant = await provider.createPrincipalManual({
+        id,
+        name: flagValue('--name'),
+        roles: parseList(flagValue('--roles')),
+        readSources: parseList(flagValue('--read')),
+        writeSource: flagValue('--write'),
+      });
+      console.log(`Principal saved: "${grant.id}"`);
+      console.log(`  Roles:        ${grant.roles.join(', ') || '<none>'}`);
+      console.log(`  Read grants:  ${grant.readSources.join(', ') || '<explicit none — public union + role bundles only>'}`);
+      console.log(`  Write source: ${grant.writeSource ?? '<client bound source>'}`);
+      console.log(`Bind clients with: gbrain auth register-client <name> --principal ${grant.id} ...`);
+    });
+  } catch (e: any) {
+    console.error('Error:', e.message);
+    process.exit(1);
+  }
+}
+
+async function principalList(): Promise<void> {
+  try {
+    await withConfiguredSql(async (sql) => {
+      const { GBrainOAuthProvider } = await import('../core/oauth-provider.ts');
+      const provider = new GBrainOAuthProvider({ sql });
+      const principals = await provider.listPrincipals();
+      if (principals.length === 0) {
+        console.log('No principals registered. Create one with: gbrain auth principal create <id> ...');
+        return;
+      }
+      for (const p of principals) {
+        console.log(`${p.id}`);
+        console.log(`  roles:        ${p.roles.join(', ') || '<none>'}`);
+        console.log(`  read grants:  ${p.readSources.join(', ') || '<none>'}`);
+        console.log(`  write source: ${p.writeSource ?? '<client bound source>'}`);
+      }
     });
   } catch (e: any) {
     console.error('Error:', e.message);
@@ -482,6 +556,18 @@ export async function runAuth(args: string[]): Promise<void> {
     }
     case 'register-client': await registerClient(rest[0], rest.slice(1)); return;
     case 'revoke-client': await revokeClient(rest[0]); return;
+    case 'principal': {
+      const [sub, ...subRest] = rest;
+      if (sub === 'create') await principalCreate(subRest);
+      else if (sub === 'list') await principalList();
+      else {
+        console.log(`Usage:
+  gbrain auth principal create <id> [--name N] [--roles r1,r2] [--read src1,src2] [--write src]
+                                                          Create/replace a canonical principal (shared grants for all its client devices)
+  gbrain auth principal list                              List principals + grants`);
+      }
+      return;
+    }
     case 'test': {
       const tokenIdx = rest.indexOf('--token');
       const url = rest.find(a => !a.startsWith('--') && a !== rest[tokenIdx + 1]);
@@ -512,6 +598,10 @@ Usage:
      --redirect-uri <https://...>                          (v0.41.3+; repeatable; required for authorization_code)
      --token-endpoint-auth-method <method>                 (v0.41.3+; client_secret_post | client_secret_basic | none;
                                                             'none' = public PKCE-only client, no secret minted)
+     --principal <id>                                      (canonical principal; overrides per-client --source/--federated-read copies)
+  gbrain auth principal create <id> [--roles r1,r2] [--read src1,src2] [--write src]
+                                                          Create/replace a canonical principal shared by all its client devices
+  gbrain auth principal list                              List principals + grants
   gbrain auth revoke-client <client_id>                   Hard-delete an OAuth 2.1 client (cascades to tokens + codes)
   gbrain auth test <url> --token <token>                  Smoke-test a remote MCP server
 `);

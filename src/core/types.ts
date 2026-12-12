@@ -330,6 +330,14 @@ export interface PageFilters {
 export interface GetPageOpts {
   /** Filter to a specific source. When omitted, getPage returns the first slug match across sources (pre-existing semantics). */
   sourceId?: string;
+  /**
+   * Federated read set (v0.34.1 #876 shape, extended to getPage for the
+   * unified-principal wave): when set, matches ANY of these sources.
+   * Wins over `sourceId` when both are present (same precedence as
+   * PageFilters). An empty array matches nothing — callers must not pass
+   * it to mean "unrestricted"; omit both fields for that.
+   */
+  sourceIds?: string[];
   /** Include soft-deleted pages. Default false. See PageFilters.includeDeleted. */
   includeDeleted?: boolean;
 }
