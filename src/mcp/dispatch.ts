@@ -167,6 +167,82 @@ export function summarizeMcpParams(opName: string, params: unknown): ParamSummar
   };
 }
 
+/**
+ * Alternate names remote LLM clients invent for the `search` / `query`
+ * text input. The tool is named `search` but its parameter is `query`, so
+ * models routinely emit `q`, `search_query`, or `text` instead — and some
+ * strict connectors (ChatGPT remote MCP) surface the resulting
+ * "Missing required parameter: query" failure as an opaque
+ * INVALID_ARGUMENT without the request ever reaching a handler. Mapping
+ * the alias onto the canonical name (only when the canonical name is
+ * absent) widens acceptance without changing any documented shape.
+ */
+const QUERY_TEXT_ALIASES = ['q', 'search_query', 'text'] as const;
+
+/**
+ * Normalize remote-client argument shapes before validation.
+ *
+ * Remote MCP connectors (ChatGPT, Grok Bot, OpenAI-agents-style bridges)
+ * emit argument shapes the strict local clients never do:
+ *   - `null` for every optional parameter (strict-mode function calling
+ *     fills optional slots with null instead of omitting them)
+ *   - stringified scalars (`"20"` for a number param, `"true"` for a
+ *     boolean) when the client's tool-call layer serializes numbers /
+ *     booleans as strings
+ *   - invented alias names for the primary text input (see above)
+ *
+ * Pre-fix, each of these failed `validateParams` with `invalid_params`
+ * (or a missing-required error) even though the caller's intent was
+ * unambiguous — while `get_page` (single obvious string param) kept
+ * working, which made the failure look search-specific. Normalization
+ * only widens acceptance: anything still ill-typed after coercion fails
+ * validation exactly as before, and canonical well-typed calls pass
+ * through byte-identical.
+ */
+export function normalizeToolParams(
+  op: Operation,
+  params: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...params };
+
+  if (op.name === 'search' || op.name === 'query') {
+    const canonical = out.query;
+    if (canonical === undefined || canonical === null || canonical === '') {
+      for (const alias of QUERY_TEXT_ALIASES) {
+        const v = out[alias];
+        if (typeof v === 'string' && v.length > 0) {
+          out.query = v;
+          delete out[alias];
+          break;
+        }
+      }
+    }
+  }
+
+  for (const [key, def] of Object.entries(op.params)) {
+    const val = out[key];
+    if (val === undefined) continue;
+    if (val === null) {
+      // Optional + null → treat as omitted. Required + null stays so
+      // validateParams reports it as missing.
+      if (!def.required) delete out[key];
+      continue;
+    }
+    if (def.type === 'number' && typeof val === 'string' && val.trim() !== '') {
+      const n = Number(val);
+      if (Number.isFinite(n)) out[key] = n;
+    } else if (
+      def.type === 'boolean' &&
+      typeof val === 'string' &&
+      /^(true|false)$/i.test(val.trim())
+    ) {
+      out[key] = val.trim().toLowerCase() === 'true';
+    }
+  }
+
+  return out;
+}
+
 /** Validate required params exist and have the expected type. Returns null on success, error message on failure. */
 export function validateParams(op: Operation, params: Record<string, unknown>): string | null {
   for (const [key, def] of Object.entries(op.params)) {
@@ -238,7 +314,7 @@ export async function dispatchToolCall(
     };
   }
 
-  const safeParams = params || {};
+  const safeParams = normalizeToolParams(op, params || {});
   const validationError = validateParams(op, safeParams);
   if (validationError) {
     return {

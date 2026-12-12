@@ -20,7 +20,7 @@ import { safeHexEqual } from '../core/timing-safe.ts';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import type { BrainEngine } from '../core/engine.ts';
 import { operations, OperationError } from '../core/operations.ts';
@@ -247,6 +247,22 @@ export function parseCorsAllowlistOAuth(): Set<string> | null {
  * cors package translates to "no CORS headers needed" — they're not
  * cross-origin so they don't trigger the gate.
  */
+/**
+ * Resolve the protected-resource URL for the MCP endpoint from the issuer
+ * URL. The MCP resource is `<issuer>/mcp`; the SDK's mcpAuthRouter defaults
+ * `resourceServerUrl` to the issuer itself, which serves protected-resource
+ * metadata at `/.well-known/oauth-protected-resource` (no path suffix) with
+ * `resource: <issuer origin>`. Spec-compliant remote clients (Grok Bot,
+ * ChatGPT connectors) instead derive the metadata URL from the MCP URL —
+ * `…/.well-known/oauth-protected-resource/mcp` — and get a 404. Passing the
+ * explicit `/mcp`-suffixed resource URL fixes both the route and the
+ * advertised `resource` value.
+ */
+export function resolveMcpResourceServerUrl(issuerUrl: URL): URL {
+  const base = issuerUrl.href.endsWith('/') ? issuerUrl.href : `${issuerUrl.href}/`;
+  return new URL('mcp', base);
+}
+
 export function resolveCorsOrigin(allowlist: Set<string> | null): cors.CorsOptions['origin'] {
   if (allowlist === null) return false;
   return (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
@@ -644,9 +660,17 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     path: '/admin',
   });
 
+  // Protected-resource identity for discovery (RFC 9728): the MCP endpoint
+  // is `<issuer>/mcp`, not the issuer origin. Without this the SDK serves
+  // metadata at the unsuffixed path and remote PKCE clients deriving
+  // `/.well-known/oauth-protected-resource/mcp` from the MCP URL 404.
+  const mcpResourceServerUrl = resolveMcpResourceServerUrl(issuerUrl);
+  const mcpResourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(mcpResourceServerUrl);
+
   const authRouterOptions: any = {
     provider: oauthProvider,
     issuerUrl,
+    resourceServerUrl: mcpResourceServerUrl,
     // v0.28: scopesSupported sourced from ALLOWED_SCOPES_LIST so MCP clients
     // (Claude Desktop, ChatGPT, Perplexity) can discover sources_admin and
     // users_admin via /.well-known/oauth-authorization-server. The legacy
@@ -671,6 +695,16 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       (res as any).json = (body: any) => {
         if (body?.grant_types_supported && !body.grant_types_supported.includes('client_credentials')) {
           body.grant_types_supported.push('client_credentials');
+        }
+        // The custom /token handler above also verifies confidential
+        // clients via HTTP Basic (client_secret_basic) — advertise it so
+        // clients that prefer Basic over POST-body secrets can discover
+        // the supported method instead of guessing.
+        if (
+          body?.token_endpoint_auth_methods_supported &&
+          !body.token_endpoint_auth_methods_supported.includes('client_secret_basic')
+        ) {
+          body.token_endpoint_auth_methods_supported.push('client_secret_basic');
         }
         return origJson(body);
       };
@@ -1368,7 +1402,11 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     res.status(405).json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed' }, id: null });
   });
 
-  app.post('/mcp', requireBearerAuth({ verifier: oauthProvider }), async (req: Request, res: Response) => {
+  // resourceMetadataUrl → WWW-Authenticate: Bearer …, resource_metadata="…"
+  // on 401s (RFC 9728 §5.1). Spec-compliant remote clients start discovery
+  // from that pointer; without it they must guess the authorization-server
+  // metadata URL, which PKCE-only clients (Grok Bot) cannot do.
+  app.post('/mcp', requireBearerAuth({ verifier: oauthProvider, resourceMetadataUrl: mcpResourceMetadataUrl }), async (req: Request, res: Response) => {
     const startTime = Date.now();
     const authInfo = (req as any).auth as AuthInfo;
 

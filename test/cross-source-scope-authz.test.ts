@@ -83,11 +83,29 @@ describe('resolveReadScope — explicit source_id is validated, not blindly hono
     )).toThrow(/permission_denied/);
   });
 
-  test('scalar-bound client may only name its own source', () => {
-    expect(resolveReadScope(ctx({ remote: true, sourceId: 'agent-context' }), 'agent-context'))
-      .toEqual({ sourceId: 'agent-context' });
-    expect(() => resolveReadScope(ctx({ remote: true, sourceId: 'agent-context' }), 'hr-restricted'))
-      .toThrow(/permission_denied/);
+  test('scalar-bound AUTHENTICATED client may only name its own source', () => {
+    // Realistic OAuth scalar-bound shape: auth threaded with a bound source.
+    const bound = ctx({
+      remote: true,
+      sourceId: 'agent-context',
+      auth: { sourceId: 'agent-context', scopes: ['read'] } as never,
+    });
+    expect(resolveReadScope(bound, 'agent-context')).toEqual({ sourceId: 'agent-context' });
+    expect(() => resolveReadScope(bound, 'hr-restricted')).toThrow(/permission_denied/);
+  });
+
+  test('no-auth non-subagent remote ctx (stdio / legacy bearer) honors explicit source (upstream semantics)', () => {
+    // stdio MCP and the legacy bearer transport launch operator-trusted
+    // per-call source selection; Confer #4 broke them by treating the
+    // transport-filled ctx.sourceId as an OAuth-style binding.
+    expect(resolveReadScope(ctx({ remote: true, sourceId: 'default' }), 'testsrc'))
+      .toEqual({ sourceId: 'testsrc' });
+  });
+
+  test('viaSubagent ctx stays bound to its host source (LLM-driven, no explicit-source escape)', () => {
+    const sub = ctx({ remote: true, sourceId: 'agent-context', viaSubagent: true });
+    expect(resolveReadScope(sub, 'agent-context')).toEqual({ sourceId: 'agent-context' });
+    expect(() => resolveReadScope(sub, 'hr-restricted')).toThrow(/permission_denied/);
   });
 
   test('local CLI may name any source (OS is the boundary)', () => {
@@ -96,5 +114,33 @@ describe('resolveReadScope — explicit source_id is validated, not blindly hono
 
   test('admin / unrestricted (no scope) may name any source', () => {
     expect(resolveReadScope(ctx({ remote: true }), 'hr-restricted')).toEqual({ sourceId: 'hr-restricted' });
+  });
+
+  // Dec 2026 remote-connector regression: real HTTP transports always fill
+  // ctx.sourceId (auth.sourceId ?? 'default'), so the "unrestricted"
+  // fallthrough above was unreachable — an admin naming another source hit
+  // the scalar-bound throw. Admin scope must short-circuit regardless.
+  test('admin-scope client may name any source even with ctx.sourceId filled', () => {
+    expect(resolveReadScope(ctx({
+      remote: true,
+      sourceId: 'default',
+      auth: { scopes: ['admin'] } as never,
+    }), 'agent-context')).toEqual({ sourceId: 'agent-context' });
+  });
+
+  // Own bound source via auth.sourceId must be allowed even when it is not
+  // duplicated into allowedSources (federated list). Pre-fix this threw
+  // permission_denied for the client's OWN source.
+  test('client may name its own bound source (auth.sourceId) even if absent from allowedSources', () => {
+    expect(resolveReadScope(ctx({
+      remote: true,
+      sourceId: 'agent-context',
+      auth: { sourceId: 'agent-context', allowedSources: ['people-directory'] } as never,
+    }), 'agent-context')).toEqual({ sourceId: 'agent-context' });
+  });
+
+  test('empty-string source_id is treated as absent (remote clients serialize "no value" as "")', () => {
+    expect(resolveReadScope(ctx({ remote: true, auth: { allowedSources: ['agent-context'] } as never }), ''))
+      .toEqual({ sourceIds: ['agent-context'] });
   });
 });

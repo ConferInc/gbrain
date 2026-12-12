@@ -5,7 +5,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { operations } from '../core/operations.ts';
 import { VERSION } from '../version.ts';
 import { buildToolDefs } from './tool-defs.ts';
-import { dispatchToolCall, validateParams, buildOperationContext } from './dispatch.ts';
+import { dispatchToolCall, validateParams, buildOperationContext, normalizeToolParams } from './dispatch.ts';
 import { getBrainHotMemoryMeta } from '../core/facts/meta-hook.ts';
 
 export async function startMcpServer(engine: BrainEngine) {
@@ -91,14 +91,15 @@ export async function handleToolCall(
   const op = operations.find(o => o.name === tool);
   if (!op) throw new Error(`Unknown tool: ${tool}`);
 
-  const validationError = validateParams(op, params);
+  const normalized = normalizeToolParams(op, params);
+  const validationError = validateParams(op, normalized);
   if (validationError) throw new Error(validationError);
 
-  const ctx = buildOperationContext(engine, params, {
+  const ctx = buildOperationContext(engine, normalized, {
     remote: false,
     logger: { info: console.log, warn: console.warn, error: console.error },
     ...(opts?.sourceId ? { sourceId: opts.sourceId } : {}),
   });
 
-  return op.handler(ctx, params);
+  return op.handler(ctx, normalized);
 }

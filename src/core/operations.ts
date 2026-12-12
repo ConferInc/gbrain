@@ -451,18 +451,51 @@ export function crossSourceScope(ctx: OperationContext): { sourceId?: string; so
  * `hr-restricted`).
  *   - no param        → caller's default scope (`sourceScopeOpts`)
  *   - '__all__'       → `crossSourceScope` (bounded to authorized sources)
- *   - explicit source → allowed ONLY if the caller may read it: it is in
- *     `allowedSources` (which — post oauth-provider federated-union — includes
- *     every federated/public source) OR the caller is admin/local. Otherwise
- *     throws `permission_denied` rather than honoring an unauthorized filter.
+ *   - explicit source → allowed ONLY if the caller may read it: it is the
+ *     caller's own bound source, it is in `allowedSources` (which — post
+ *     oauth-provider federated-union — includes every federated/public
+ *     source), or the caller is admin/local. Otherwise throws
+ *     `permission_denied` rather than honoring an unauthorized filter.
  */
 export function resolveReadScope(
   ctx: OperationContext,
   sourceIdParam: string | undefined,
 ): { sourceId?: string; sourceIds?: string[] } {
-  if (sourceIdParam === undefined) return sourceScopeOpts(ctx);
+  // '' is how some remote clients serialize "no value"; treat as absent
+  // rather than as a (nonexistent) source named ''.
+  if (sourceIdParam === undefined || sourceIdParam === '') return sourceScopeOpts(ctx);
   if (sourceIdParam === '__all__') return crossSourceScope(ctx);
   if (ctx.remote === false) return { sourceId: sourceIdParam }; // local: OS is the boundary
+
+  // Own bound source: the token's registered source (auth.sourceId),
+  // falling back to the transport-threaded ctx.sourceId for authorized
+  // callers whose AuthInfo predates the source_id column. Naming your
+  // own source must never throw — scalar-scoped ops (get_page) already
+  // read it. Pre-fix, the allowedSources branch below ran first, so a
+  // federated client whose bound source was not also duplicated into
+  // allowedSources got permission_denied for its OWN source.
+  const ownBoundSource = ctx.auth ? (ctx.auth.sourceId ?? ctx.sourceId) : ctx.sourceId;
+  if (ownBoundSource && sourceIdParam === ownBoundSource) {
+    return { sourceId: sourceIdParam };
+  }
+
+  // Admin-scope tokens are unrestricted by definition (scope hierarchy:
+  // admin implies every other scope). Real HTTP transports always fill
+  // ctx.sourceId (auth.sourceId ?? 'default'), so without this check an
+  // admin naming another source hit the scalar-bound throw below — the
+  // "unrestricted" fallthrough at the end was unreachable in production.
+  if (ctx.auth?.scopes?.includes('admin')) return { sourceId: sourceIdParam };
+
+  // No-auth remote surfaces: stdio MCP (operator-launched local pipe) and
+  // the legacy bearer HTTP transport (token validated upstream, no
+  // AuthInfo threaded). Both predate multi-source scoping and honored an
+  // explicit source_id verbatim — local multi-source agents relying on
+  // per-call source selection broke when this resolver started throwing
+  // for them. Subagent tool calls are the exception: viaSubagent ctxs are
+  // LLM-driven with a hardcoded host source and stay on the strict ladder
+  // below. Authenticated (OAuth) callers always take the strict ladder.
+  if (!ctx.auth && ctx.viaSubagent !== true) return { sourceId: sourceIdParam };
+
   const allowed = ctx.auth?.allowedSources;
   if (allowed && allowed.length > 0) {
     if (!allowed.includes(sourceIdParam)) {
@@ -476,7 +509,7 @@ export function resolveReadScope(
     }
     return { sourceId: sourceIdParam };
   }
-  return { sourceId: sourceIdParam }; // unrestricted (admin / no source binding)
+  return { sourceId: sourceIdParam }; // unrestricted (no source binding)
 }
 
 export interface Operation {
@@ -1322,17 +1355,27 @@ const search: Operation = {
     query: { type: 'string', required: true },
     limit: { type: 'number', description: 'Max results (default 20)' },
     offset: { type: 'number', description: 'Skip first N results (for pagination)' },
+    source_id: {
+      type: 'string',
+      description:
+        "v0.34: scope search to a single source. Defaults to the caller's authorized source scope. Pass '__all__' to search every source the caller is authorized to read. Unauthorized sources are rejected with permission_denied (same resolver as `query`).",
+    },
   },
   handler: async (ctx, p) => {
     const startedAt = Date.now();
     const queryText = p.query as string;
     // v0.34.1 (#861 — P0 leak seal): thread caller's source scope into
     // searchKeyword. Pre-fix this op silently returned cross-source hits
-    // for any auth'd OAuth client.
+    // for any auth'd OAuth client. Explicit source_id is validated through
+    // resolveReadScope (parity with `query`): remote clients may name
+    // their own bound source, an authorized federated source, or
+    // '__all__' (bounded to authorized sources) — never an isolated one.
+    const sourceIdParam = typeof p.source_id === 'string' ? p.source_id : undefined;
+    const searchSourceScope = resolveReadScope(ctx, sourceIdParam);
     const raw = await ctx.engine.searchKeyword(queryText, {
       limit: (p.limit as number) || 20,
       offset: (p.offset as number) || 0,
-      ...sourceScopeOpts(ctx),
+      ...searchSourceScope,
     });
     const results = dedupResults(raw);
     const latency_ms = Date.now() - startedAt;
@@ -3225,6 +3268,40 @@ const get_recent_transcripts: Operation = {
 
 // --- v0.28: whoami + sources management ---
 
+/**
+ * Embedding-provider reachability for the whoami response. Delegates to
+ * the gateway's structured diagnosis (`diagnoseEmbedding`) so the
+ * predicate and the diagnostic can never drift. `status` is the
+ * machine-readable degraded-mode signal remote clients key on:
+ * 'configured' | 'not_configured' (with `reason` naming the exact
+ * diagnosis branch, e.g. 'missing_env'). Env var NAMES only — never
+ * values. Dynamic import mirrors the query-op image branch; static
+ * import would risk a cycle through the gateway's recipe graph.
+ */
+async function diagnoseEmbeddingsForWhoami(): Promise<Record<string, unknown>> {
+  try {
+    const { diagnoseEmbedding } = await import('./ai/gateway.ts');
+    const d = diagnoseEmbedding();
+    if (d.ok) {
+      return { configured: true, status: 'configured', model: d.model, provider: d.provider };
+    }
+    const out: Record<string, unknown> = {
+      configured: false,
+      status: 'not_configured',
+      reason: d.reason,
+    };
+    if ('model' in d && typeof d.model === 'string' && d.model.length > 0) {
+      out.model = d.model;
+    }
+    if (d.reason === 'missing_env') {
+      out.missing_env_vars = d.missingEnvVars;
+    }
+    return out;
+  } catch {
+    return { configured: false, status: 'not_configured', reason: 'diagnosis_failed' };
+  }
+}
+
 const whoami: Operation = {
   name: 'whoami',
   description:
@@ -3237,13 +3314,20 @@ const whoami: Operation = {
   params: {},
   scope: 'read',
   handler: async (ctx) => {
+    // Embeddings reachability, surfaced on every transport shape so a
+    // remote client can tell "keyword-only degraded mode" from "healthy"
+    // without guessing (the search ops themselves return bare arrays and
+    // cannot evolve a metadata field without breaking existing clients).
+    // Fail-open: a diagnostic error degrades to not_configured rather
+    // than failing the identity call.
+    const embeddings = await diagnoseEmbeddingsForWhoami();
     // Trust boundary: ctx.remote === false is the trusted local CLI surface.
     // Returning OAuth-shaped scopes here would resurrect the v0.26.9 footgun
     // where code conditionally trusted on `scopes.includes('admin')` instead
     // of `ctx.remote === false`. Empty scopes array forces clients to
     // special-case `transport: 'local'` explicitly.
     if (ctx.remote === false) {
-      return { transport: 'local', scopes: [] };
+      return { transport: 'local', scopes: [], embeddings };
     }
     if (!ctx.auth) {
       throw new OperationError(
@@ -3264,6 +3348,7 @@ const whoami: Operation = {
         client_name: ctx.auth.clientName ?? ctx.auth.clientId,
         scopes: ctx.auth.scopes,
         expires_at: ctx.auth.expiresAt ?? null,
+        embeddings,
       };
     }
     return {
@@ -3271,6 +3356,7 @@ const whoami: Operation = {
       token_name: ctx.auth.clientName ?? ctx.auth.clientId,
       scopes: ctx.auth.scopes,
       expires_at: null,
+      embeddings,
     };
   },
   cliHints: { name: 'whoami' },
