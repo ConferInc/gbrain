@@ -51,6 +51,12 @@ import {
 } from './git-remote.ts';
 import { gbrainPath } from './config.ts';
 import { isValidSourceId } from './source-id.ts';
+import {
+  assertSensitivityAllowed,
+  isSourceSensitivity,
+  resolveSourceSensitivity,
+  type SourceSensitivity,
+} from './principal.ts';
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
@@ -65,7 +71,8 @@ export type SourceOpErrorCode =
   | 'not_found'
   | 'protected_id'
   | 'clone_dir_outside_gbrain'
-  | 'symlink_escape';
+  | 'symlink_escape'
+  | 'invalid_sensitivity';
 
 export class SourceOpError extends Error {
   constructor(
@@ -110,6 +117,7 @@ export interface SourceListEntry {
   local_path: string | null;
   remote_url: string | null;
   federated: boolean;
+  sensitivity: SourceSensitivity;
   page_count: number;
   last_sync_at: string | null;
 }
@@ -120,6 +128,7 @@ export interface SourceStatus {
   local_path: string | null;
   remote_url: string | null;
   federated: boolean;
+  sensitivity: SourceSensitivity;
   page_count: number;
   last_sync_at: string | null;
   last_commit: string | null;
@@ -138,6 +147,8 @@ export interface AddSourceOpts {
   localPath?: string | null;
   remoteUrl?: string;
   federated?: boolean | null;
+  /** Sensitivity tier ('public'|'project'|'confidential'); name-floor enforced. */
+  sensitivity?: string;
   /**
    * Override clone destination. Defaults to $GBRAIN_HOME/clones/<id>/.
    * Only honored when remoteUrl is set.
@@ -260,6 +271,25 @@ export async function addSource(
 ): Promise<SourceRow> {
   validateSourceId(opts.id);
 
+  // Sensitivity validation BEFORE any filesystem/DB work: an invalid tier
+  // string, or a tier below the id's name floor (e.g. registering
+  // `hr-restricted` as `public`), fails loud here rather than publishing
+  // a confidential source to the federated union.
+  if (opts.sensitivity !== undefined) {
+    if (!isSourceSensitivity(opts.sensitivity)) {
+      throw new SourceOpError(
+        'invalid_sensitivity',
+        `Invalid sensitivity "${opts.sensitivity}" for source "${opts.id}". ` +
+          `Expected one of: public, project, confidential.`,
+      );
+    }
+    try {
+      assertSensitivityAllowed(opts.id, opts.sensitivity);
+    } catch (e) {
+      throw new SourceOpError('invalid_sensitivity', (e as Error).message, e);
+    }
+  }
+
   // Q4: pre-flight collision check before any clone work.
   const existing = await engine.executeRaw<{ id: string }>(
     `SELECT id FROM sources WHERE id = $1`,
@@ -330,6 +360,9 @@ export async function addSource(
     if (opts.federated !== null && opts.federated !== undefined) {
       config.federated = opts.federated;
     }
+    if (opts.sensitivity !== undefined) {
+      config.sensitivity = opts.sensitivity;
+    }
     const displayName = opts.name ?? opts.id;
 
     try {
@@ -377,6 +410,9 @@ export async function addSource(
     const config: Record<string, unknown> = {};
     if (opts.federated !== null && opts.federated !== undefined) {
       config.federated = opts.federated;
+    }
+    if (opts.sensitivity !== undefined) {
+      config.sensitivity = opts.sensitivity;
     }
     const displayName = opts.name ?? opts.id;
     await engine.executeRaw(
@@ -479,6 +515,7 @@ export async function listSources(
       local_path: r.local_path,
       remote_url: typeof cfg.remote_url === 'string' ? cfg.remote_url : null,
       federated: cfg.federated === true,
+      sensitivity: resolveSourceSensitivity(r.id, cfg),
       page_count: await countPages(engine, r.id),
       last_sync_at: r.last_sync_at ? new Date(r.last_sync_at).toISOString() : null,
     });
@@ -624,6 +661,7 @@ export async function getSourceStatus(
     local_path: src.local_path,
     remote_url: remoteUrl,
     federated: isFederated(src.config),
+    sensitivity: resolveSourceSensitivity(src.id, src.config),
     page_count: await countPages(engine, id),
     last_sync_at: src.last_sync_at ? new Date(src.last_sync_at).toISOString() : null,
     last_commit: src.last_commit,

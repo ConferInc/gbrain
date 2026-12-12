@@ -5000,6 +5000,34 @@ export const MIGRATIONS: Migration[] = [
       `,
     },
   },
+  {
+    version: 111,
+    name: 'principals_unified_identity',
+    // Unified cross-client identity (Confer, Dec 2026): canonical
+    // principals grouping every OAuth client device (ChatGPT / Codex /
+    // Claude / Grok Bot) for one person/agent. `principals.read_sources`
+    // is the single explicit-grant list (the ONLY way a confidential
+    // source becomes readable); `roles` drive project-source bundles;
+    // `write_source` is the single write tenant. Clients bind via
+    // oauth_clients.principal_id (NULL = legacy per-client grants,
+    // resolved sensitivity-fenced). Source sensitivity tiers live in
+    // sources.config.sensitivity (no column needed). Additive, both engines.
+    idempotent: true,
+    sql: `
+      CREATE TABLE IF NOT EXISTS principals (
+        id            TEXT PRIMARY KEY,
+        name          TEXT NOT NULL,
+        roles         TEXT[] NOT NULL DEFAULT '{}',
+        read_sources  TEXT[] NOT NULL DEFAULT '{}',
+        write_source  TEXT REFERENCES sources(id) ON DELETE SET NULL,
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      ALTER TABLE oauth_clients
+        ADD COLUMN IF NOT EXISTS principal_id TEXT REFERENCES principals(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_oauth_clients_principal_id
+        ON oauth_clients(principal_id) WHERE principal_id IS NOT NULL;
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length > 0

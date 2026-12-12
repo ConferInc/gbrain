@@ -841,6 +841,17 @@ CREATE INDEX IF NOT EXISTS idx_mcp_log_agent_time ON mcp_request_log(agent_name,
 -- ============================================================
 -- OAuth 2.1: clients, tokens, authorization codes
 -- ============================================================
+-- Unified principals (v111; mirrors src/schema.sql): canonical identity
+-- + grant set shared by every OAuth client device for one person/agent.
+CREATE TABLE IF NOT EXISTS principals (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  roles         TEXT[] NOT NULL DEFAULT '{}',
+  read_sources  TEXT[] NOT NULL DEFAULT '{}',
+  write_source  TEXT REFERENCES sources(id) ON DELETE SET NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS oauth_clients (
   client_id               TEXT PRIMARY KEY,
   client_secret_hash      TEXT,
@@ -855,6 +866,7 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   deleted_at              TIMESTAMPTZ,
   source_id               TEXT REFERENCES sources(id) ON DELETE RESTRICT,
   federated_read          TEXT[] NOT NULL DEFAULT '{}',
+  principal_id            TEXT REFERENCES principals(id) ON DELETE SET NULL,
   -- v0.38 Slice 2 + 3: per-OAuth-client budget cap (v84) + agent binding (v85).
   -- bound_* columns are NULL on legacy clients (no agent scope by default).
   budget_usd_per_day      NUMERIC(10, 2) NULL,
@@ -874,6 +886,8 @@ CREATE INDEX IF NOT EXISTS idx_oauth_clients_source_id
   ON oauth_clients(source_id) WHERE source_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_oauth_clients_federated_read
   ON oauth_clients USING GIN (federated_read);
+CREATE INDEX IF NOT EXISTS idx_oauth_clients_principal_id
+  ON oauth_clients(principal_id) WHERE principal_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS oauth_tokens (
   token_hash   TEXT PRIMARY KEY,

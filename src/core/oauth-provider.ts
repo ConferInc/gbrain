@@ -25,6 +25,12 @@ import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { hashToken, generateToken, isUndefinedColumnError } from './utils.ts';
 import { hasScope, assertAllowedScopes, parseScopeString, InvalidScopeError } from './scope.ts';
+import {
+  resolvePrincipalAccess,
+  sourceMetaFromRow,
+  type PrincipalGrant,
+  type SourceMeta,
+} from './principal.ts';
 import type { SqlQuery, SqlValue } from './sql-query.ts';
 export type { SqlQuery, SqlValue };
 
@@ -386,10 +392,11 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
   private readonly dcrDisabled: boolean;
   private tokenTtl: number;
   private refreshTtl: number;
-  // #authz federated-union: cache of public (federated:true) source ids,
-  // unioned into every source-scoped client's read scope. Short TTL — sources
-  // change rarely and this is consulted on the token-verify hot path.
-  private _federatedSourceIds: { ids: string[]; at: number } | null = null;
+  // #authz federated-union: cache of source metas (id + sensitivity +
+  // public-union eligibility), consulted on the token-verify hot path.
+  // Short TTL — sources change rarely. Supersedes the federated-ids-only
+  // cache when sensitivity tiers landed (unified-principal wave).
+  private _sourceMetas: { metas: SourceMeta[]; at: number } | null = null;
 
   constructor(options: GBrainOAuthProviderOptions) {
     this.sql = options.sql;
@@ -585,37 +592,63 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
   // -------------------------------------------------------------------------
 
   /**
-   * #authz federated-union: the set of PUBLIC (federated:true) source ids.
-   * Unioned into a source-scoped client's read scope so public sources are
-   * readable by everyone (the `federated` flag is the single source of truth
-   * for "public"). Cached 60s; degrades to [] on error (grants no extra access).
+   * Source metas for sensitivity-aware resolution. Cached 60s; degrades
+   * to [] on error (grants no union access — fail closed for the union,
+   * while explicit grants still resolve by id + name floor).
    */
-  private async getFederatedSourceIds(): Promise<string[]> {
+  private async getSourceMetas(): Promise<SourceMeta[]> {
     const now = Date.now();
-    if (this._federatedSourceIds && now - this._federatedSourceIds.at < 60_000) {
-      return this._federatedSourceIds.ids;
+    if (this._sourceMetas && now - this._sourceMetas.at < 60_000) {
+      return this._sourceMetas.metas;
     }
-    let ids: string[] = [];
+    let metas: SourceMeta[] = [];
     try {
-      // Evaluate `federated` in JS, mirroring sources-ops.ts parseConfig/isFederated:
-      // `config` may be stored as a JSON-encoded STRING (not a jsonb object), in
-      // which case the SQL `config->>'federated'` predicate returns NULL and
-      // silently misses the source. Parsing here matches how sources_list reads it.
+      // Sensitivity is evaluated in JS from the parsed config (see
+      // principal.ts): `config` may be a JSON STRING on some drivers, and
+      // the name floor + tier precedence are policy, not SQL.
       const rows = await this.sql`SELECT id, config FROM sources`;
-      for (const r of rows as Array<Record<string, unknown>>) {
-        let cfg: unknown = r.config;
-        if (typeof cfg === 'string') {
-          try { cfg = JSON.parse(cfg); } catch { cfg = {}; }
-        }
-        if (cfg && typeof cfg === 'object' && (cfg as Record<string, unknown>).federated === true) {
-          ids.push(String(r.id));
-        }
-      }
+      metas = (rows as Array<Record<string, unknown>>).map((r) =>
+        sourceMetaFromRow(String(r.id), r.config),
+      );
     } catch {
-      ids = [];
+      metas = [];
     }
-    this._federatedSourceIds = { ids, at: now };
-    return ids;
+    this._sourceMetas = { metas, at: now };
+    return metas;
+  }
+
+  /**
+   * Load a principal grant row by id. Returns null when there is no such
+   * principal OR the `principals` table does not exist yet (pre-v111
+   * brain) — callers fall back to the legacy client resolution path.
+   * Genuine DB errors propagate (fail closed at the verify boundary is
+   * worse than a loud 500 here; a masked outage must not silently widen
+   * or narrow grants).
+   */
+  private async loadPrincipal(principalId: string): Promise<PrincipalGrant | null> {
+    let rows: Array<Record<string, unknown>>;
+    try {
+      rows = await this.sql`
+        SELECT id, roles, read_sources, write_source FROM principals WHERE id = ${principalId}
+      ` as Array<Record<string, unknown>>;
+    } catch (err) {
+      // Pre-v111 brain: table missing (42P01 / "relation ... does not exist").
+      const e = err as { code?: string; message?: string };
+      if (e?.code === '42P01' || /relation .* does not exist/i.test(e?.message ?? '')) {
+        return null;
+      }
+      throw err;
+    }
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      id: String(r.id),
+      roles: Array.isArray(r.roles) ? (r.roles as string[]) : [],
+      readSources: Array.isArray(r.read_sources) ? (r.read_sources as string[]) : [],
+      writeSource: typeof r.write_source === 'string' && r.write_source.length > 0
+        ? r.write_source
+        : undefined,
+    };
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -637,7 +670,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
     try {
       oauthRows = await this.sql`
         SELECT t.client_id, t.scopes, t.expires_at, t.resource, c.client_name,
-               c.source_id, c.federated_read
+               c.source_id, c.federated_read, c.principal_id
         FROM oauth_tokens t
         LEFT JOIN oauth_clients c ON c.client_id = t.client_id
         WHERE t.token_hash = ${tokenHash} AND t.token_type = 'access'
@@ -648,7 +681,11 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
       // projection so auth keeps working until the operator runs
       // apply-migrations. Probe both column names so partial-upgrade brains
       // (v60 applied but v61 didn't yet) also fall through cleanly.
-      if (isUndefinedColumnError(err, 'source_id') || isUndefinedColumnError(err, 'federated_read')) {
+      if (
+        isUndefinedColumnError(err, 'source_id') ||
+        isUndefinedColumnError(err, 'federated_read') ||
+        isUndefinedColumnError(err, 'principal_id')
+      ) {
         // Try the v60-only projection first (source_id but no federated_read).
         try {
           oauthRows = await this.sql`
@@ -690,54 +727,52 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
       // array vs undefined matters: empty array = explicit no-federated-
       // read; undefined = column missing on this brain.
       const federatedRaw = row.federated_read;
-      let allowedSources = Array.isArray(federatedRaw)
+      const clientFederatedRead = Array.isArray(federatedRaw)
         ? (federatedRaw as string[])
         : undefined;
-      // #authz federated-union: a source-scoped client (allowedSources defined)
-      // must ALSO read every PUBLIC (federated:true) source — that is what
-      // "federated" means. Admin/unrestricted clients (allowedSources undefined)
-      // already read all sources, so they need no union. This makes federated:true
-      // the single source of truth for "public" (new public sources auto-propagate),
-      // and it fixes "federated sources unreachable via MCP retrieval".
-      //
-      // The client's OWN bound source (row.source_id, server-registered at
-      // client creation — never caller-supplied) must also stay in the set:
-      // sourceScopeOpts prefers allowedSources over the scalar sourceId, so
-      // unioning public sources WITHOUT the bound source silently scopes
-      // search/query to public sources only while get_page (scalar-scoped)
-      // still reads the bound source — the "get_page works, search returns
-      // nothing" asymmetry. Pre-union, federated_read=[] fell through to the
-      // scalar; the union turned [] into a non-empty public-only set and
-      // dropped the bound source.
-      if (allowedSources !== undefined) {
-        const fed = await this.getFederatedSourceIds();
-        const ownSourceId = typeof row.source_id === 'string' && row.source_id.length > 0
-          ? row.source_id
-          : undefined;
-        const unioned = Array.from(new Set([
-          ...(ownSourceId ? [ownSourceId] : []),
-          ...allowedSources,
-          ...fed,
-        ]));
-        if (unioned.length > 0) {
-          allowedSources = unioned;
-        }
-      }
+      const scopes = (row.scopes as string[]) || [];
+      const clientSourceId = (row.source_id as string | null) ?? undefined;
+      // Unified-principal resolution (principal.ts): when the client
+      // carries a `principal_id`, EVERY client device for that principal
+      // (ChatGPT / Codex / Claude / Grok Bot) resolves to the same
+      // canonical grant set — the per-client source_id/federated_read
+      // copies are ignored, ending cross-client drift. The resolver also
+      // fences the legacy path: the public union only adds sensitivity-
+      // `public` sources (a `federated: true` flag on a restricted source
+      // no longer publishes it), legacy explicit grants to confidential
+      // sources are stripped (non-admin), and the client's OWN bound
+      // source always survives the union (the "get_page works, search
+      // returns nothing" asymmetry PR #11 fixed inline — now structural).
+      const principalIdRaw = row.principal_id;
+      const principal = typeof principalIdRaw === 'string' && principalIdRaw.length > 0
+        ? await this.loadPrincipal(principalIdRaw)
+        : null;
+      const resolved = resolvePrincipalAccess({
+        scopes,
+        clientSourceId,
+        clientFederatedRead,
+        principal,
+        sourceMetas: await this.getSourceMetas(),
+      });
       return {
         token,
         clientId: row.client_id as string,
         clientName: (row.client_name as string | null) ?? undefined,
-        scopes: (row.scopes as string[]) || [],
+        scopes,
         expiresAt,
         resource: row.resource ? new URL(row.resource as string) : undefined,
-        // v0.34.1 (#861, D2): source-isolation scope from oauth_clients.
-        // Undefined when the row predates v60 or when the brain itself
-        // predates v60 (fell through to the legacy projection above).
-        sourceId: (row.source_id as string | null) ?? undefined,
-        // v0.34.1 (#876): federated read scope. sourceScopeOpts in
-        // operations.ts prefers this array over scalar sourceId when set
-        // and non-empty.
-        allowedSources,
+        // Effective WRITE source (principal writeSource wins over the
+        // per-client bound source). The HTTP transport threads this into
+        // ctx.sourceId, so op handlers see one canonical value.
+        sourceId: resolved.writeSource,
+        // Effective READ set. sourceScopeOpts prefers this array over the
+        // scalar when set and non-empty.
+        allowedSources: resolved.readSources,
+        principalId: resolved.principalId,
+        roles: resolved.roles.length > 0 ? resolved.roles : undefined,
+        deniedSources: resolved.deniedConfidential.length > 0
+          ? resolved.deniedConfidential
+          : undefined,
       } as AuthInfo;
     }
 
@@ -929,6 +964,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
     sourceId: string = 'default',
     federatedRead?: string[],
     tokenEndpointAuthMethod?: string,
+    principalId?: string,
   ): Promise<{ clientId: string; clientSecret?: string }> {
     // v0.28: ALLOWED_SCOPES allowlist. Reject `--scopes "read flying-unicorn"`
     // at registration so meaningless scope strings can't pile up in the DB.
@@ -965,14 +1001,42 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
         INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, redirect_uris,
                                     grant_types, scope, token_endpoint_auth_method,
                                     client_id_issued_at,
-                                    source_id, federated_read)
+                                    source_id, federated_read, principal_id)
         VALUES (${clientId}, ${secretHash}, ${name},
                 ${pgArray(redirectUris)}, ${pgArray(grantTypes)}, ${scopes}, ${authMethod}, ${now},
-                ${sourceId}, ${pgArray(federated)})
+                ${sourceId}, ${pgArray(federated)}, ${principalId ?? null})
       `;
     } catch (err) {
-      // Pre-v60 / pre-v61 brain: column missing. Fall back through both
-      // projections so registration still works until apply-migrations.
+      // Pre-v60 / pre-v61 / pre-v111 brain: column missing. Fall back
+      // through the projections so registration still works until
+      // apply-migrations. A principal_id on a pre-v111 brain cannot be
+      // persisted — fail loud rather than silently registering an
+      // unbound client the operator believes is principal-scoped.
+      if (isUndefinedColumnError(err, 'principal_id')) {
+        if (principalId) {
+          throw new Error(
+            `Cannot register client with principal '${principalId}': this brain ` +
+              `predates migration v111 (oauth_clients.principal_id missing). ` +
+              `Run 'gbrain apply-migrations --yes' first.`,
+          );
+        }
+        // No principal requested: retry the same INSERT shape minus the
+        // new column via the federated_read tier below.
+        try {
+          await this.sql`
+            INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, redirect_uris,
+                                        grant_types, scope, token_endpoint_auth_method,
+                                        client_id_issued_at, source_id, federated_read)
+            VALUES (${clientId}, ${secretHash}, ${name},
+                    ${pgArray(redirectUris)}, ${pgArray(grantTypes)}, ${scopes}, ${authMethod}, ${now},
+                    ${sourceId}, ${pgArray(federated)})
+          `;
+          return { clientId, clientSecret };
+        } catch (err2) {
+          if (!isUndefinedColumnError(err2, 'federated_read')) throw err2;
+          err = err2; // fall through to the federated_read tier below
+        }
+      }
       if (isUndefinedColumnError(err, 'federated_read')) {
         // v60-only brain: source_id but no federated_read.
         try {
@@ -1010,6 +1074,86 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
     }
 
     return { clientId, clientSecret };
+  }
+
+  // -------------------------------------------------------------------------
+  // Principals (unified identity — Dec 2026)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Create (or replace) a canonical principal: the single grant set
+   * shared by every OAuth client bound to it. Validates that every
+   * named read/write source EXISTS — an operator typo must fail loud at
+   * grant time, not silently resolve to no-access at token time.
+   * Explicit grants to confidential sources are allowed here (that is
+   * the deliberate escape hatch); they are never added implicitly.
+   */
+  async createPrincipalManual(opts: {
+    id: string;
+    name?: string;
+    roles?: string[];
+    readSources?: string[];
+    writeSource?: string;
+  }): Promise<PrincipalGrant> {
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(opts.id)) {
+      throw new Error(
+        `Invalid principal id "${opts.id}". Must be 1-64 chars: lowercase letters, digits, '-' or '_'.`,
+      );
+    }
+    const readSources = opts.readSources ?? [];
+    const referenced = [...new Set([...readSources, ...(opts.writeSource ? [opts.writeSource] : [])])];
+    if (referenced.length > 0) {
+      const rows = await this.sql`SELECT id FROM sources` as Array<Record<string, unknown>>;
+      const existing = new Set(rows.map((r) => String(r.id)));
+      const unknown = referenced.filter((id) => !existing.has(id));
+      if (unknown.length > 0) {
+        throw new Error(
+          `Unknown source(s) for principal '${opts.id}': ${unknown.join(', ')}. ` +
+            `Register the source(s) first (gbrain sources add) or fix the grant list.`,
+        );
+      }
+    }
+    const grant: PrincipalGrant = {
+      id: opts.id,
+      roles: opts.roles ?? [],
+      readSources,
+      writeSource: opts.writeSource,
+    };
+    await this.sql`
+      INSERT INTO principals (id, name, roles, read_sources, write_source)
+      VALUES (${grant.id}, ${opts.name ?? grant.id}, ${pgArray(grant.roles)},
+              ${pgArray(grant.readSources)}, ${grant.writeSource ?? null})
+      ON CONFLICT (id) DO UPDATE SET
+        name = EXCLUDED.name,
+        roles = EXCLUDED.roles,
+        read_sources = EXCLUDED.read_sources,
+        write_source = EXCLUDED.write_source
+    `;
+    return grant;
+  }
+
+  /** List all principals with their grants (operator visibility CLI). */
+  async listPrincipals(): Promise<PrincipalGrant[]> {
+    let rows: Array<Record<string, unknown>>;
+    try {
+      rows = await this.sql`
+        SELECT id, roles, read_sources, write_source FROM principals ORDER BY id
+      ` as Array<Record<string, unknown>>;
+    } catch (err) {
+      const e = err as { code?: string; message?: string };
+      if (e?.code === '42P01' || /relation .* does not exist/i.test(e?.message ?? '')) {
+        return []; // pre-v111 brain
+      }
+      throw err;
+    }
+    return rows.map((r) => ({
+      id: String(r.id),
+      roles: Array.isArray(r.roles) ? (r.roles as string[]) : [],
+      readSources: Array.isArray(r.read_sources) ? (r.read_sources as string[]) : [],
+      writeSource: typeof r.write_source === 'string' && r.write_source.length > 0
+        ? r.write_source
+        : undefined,
+    }));
   }
 
   // -------------------------------------------------------------------------

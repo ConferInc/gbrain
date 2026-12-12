@@ -89,6 +89,24 @@ COPY src/core/ai/recipes/openai.ts       /root/.bun/install/global/node_modules/
 COPY src/mcp/dispatch.ts                /root/.bun/install/global/node_modules/gbrain/src/mcp/dispatch.ts
 COPY src/mcp/server.ts                  /root/.bun/install/global/node_modules/gbrain/src/mcp/server.ts
 COPY src/commands/serve-http.ts         /root/.bun/install/global/node_modules/gbrain/src/commands/serve-http.ts
+# Unified cross-client identity + sensitivity-fenced access (Dec 2026) —
+# principal.ts is the canonical principal/role/sensitivity resolver used by
+# oauth-provider.ts at token-verify time; operations.ts (above) consumes its
+# AuthInfo fields (whoami visibility, denied-source fence in resolveReadScope,
+# get_page federated reads, confidential put_page fence, sources_list/status
+# fencing); sources-ops.ts enforces sensitivity at source registration;
+# engines + types carry getPage sourceIds; schemas carry the principals
+# table (fresh installs) while migrate.ts (above) carries v111 (upgrades);
+# auth.ts carries --principal + principal create/list. ALL must ship or
+# token resolution silently falls back to legacy per-client grants.
+COPY src/core/principal.ts              /root/.bun/install/global/node_modules/gbrain/src/core/principal.ts
+COPY src/core/sources-ops.ts            /root/.bun/install/global/node_modules/gbrain/src/core/sources-ops.ts
+COPY src/core/pglite-engine.ts          /root/.bun/install/global/node_modules/gbrain/src/core/pglite-engine.ts
+COPY src/core/postgres-engine.ts        /root/.bun/install/global/node_modules/gbrain/src/core/postgres-engine.ts
+COPY src/core/types.ts                  /root/.bun/install/global/node_modules/gbrain/src/core/types.ts
+COPY src/core/schema-embedded.ts        /root/.bun/install/global/node_modules/gbrain/src/core/schema-embedded.ts
+COPY src/core/pglite-schema.ts          /root/.bun/install/global/node_modules/gbrain/src/core/pglite-schema.ts
+COPY src/commands/auth.ts               /root/.bun/install/global/node_modules/gbrain/src/commands/auth.ts
 
 EXPOSE 3000
 

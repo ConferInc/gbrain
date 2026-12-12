@@ -791,14 +791,19 @@ export class PGLiteEngine implements BrainEngine {
   }
 
   // Pages CRUD
-  async getPage(slug: string, opts?: { sourceId?: string; includeDeleted?: boolean }): Promise<Page | null> {
+  async getPage(slug: string, opts?: { sourceId?: string; sourceIds?: string[]; includeDeleted?: boolean }): Promise<Page | null> {
     // v0.26.5: hide soft-deleted by default; opt-in via opts.includeDeleted.
     const includeDeleted = opts?.includeDeleted === true;
-    const sourceId = opts?.sourceId;
     const where: string[] = ['slug = $1'];
     const params: unknown[] = [slug];
-    if (sourceId) {
-      params.push(sourceId);
+    // Federated array wins over scalar (PageFilters precedence). Empty
+    // array matches nothing — fail closed rather than widening scope.
+    if (opts?.sourceIds !== undefined) {
+      if (opts.sourceIds.length === 0) return null;
+      params.push(opts.sourceIds);
+      where.push(`source_id = ANY($${params.length}::text[])`);
+    } else if (opts?.sourceId) {
+      params.push(opts.sourceId);
       where.push(`source_id = $${params.length}`);
     }
     if (!includeDeleted) {
